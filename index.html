@@ -1,0 +1,489 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>WebAR 粒子星球手势互动</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+      background: #000;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    #video {
+      position: fixed;
+      inset: 0;
+      object-fit: cover;
+      transform: scaleX(-1);      /* 像镜子一样 */
+      z-index: 0;
+      filter: brightness(0.22) saturate(0.7); /* 压暗真实画面，星球更明显 */
+    }
+    #canvas3d {
+      position: fixed;
+      inset: 0;
+      z-index: 1;
+      pointer-events: none;
+    }
+    #hud {
+      position: fixed;
+      left: 12px;
+      bottom: 12px;
+      padding: 8px 12px;
+      border-radius: 6px;
+      background: rgba(0,0,0,0.55);
+      color: #fff;
+      font-size: 13px;
+      line-height: 1.4;
+      z-index: 2;
+      max-width: 320px;
+    }
+    #hud strong { color: #f6e2b0; }
+  </style>
+</head>
+<body>
+  <video id="video" autoplay playsinline muted></video>
+  <canvas id="canvas3d"></canvas>
+  <div id="hud">
+    <div><strong></strong></div>
+    
+  </div>
+
+  <!-- Three.js from unpkg -->
+  <script src="https://unpkg.com/three@0.160.0/build/three.min.js"></script>
+  <!-- MediaPipe Hands from unpkg -->
+  <script src="https://unpkg.com/@mediapipe/hands/hands.js"></script>
+
+  <script>
+    const video = document.getElementById('video');
+    const canvas = document.getElementById('canvas3d');
+
+    // ========== Three.js 初始化 ==========
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+    renderer.setPixelRatio(window.devicePixelRatio);
+
+    const scene = new THREE.Scene();
+    scene.background = null;
+
+    const camera = new THREE.PerspectiveCamera(
+      60,
+      window.innerWidth / window.innerHeight,
+      0.1,
+      1000
+    );
+
+    // 相机采用球坐标绕星球转
+    let camRadius = 10;
+    let camTheta = 0;                    // 左右旋转
+    let camPhi = 0;                      // 上下视角（由手势控制）
+    let camPhiTarget = 0;
+
+    const dirLight = new THREE.DirectionalLight(0xffffff, 1.2);
+    dirLight.position.set(4, 6, 8);
+    scene.add(dirLight);
+
+    const ambient = new THREE.AmbientLight(0x222222, 1.5);
+    scene.add(ambient);
+
+    function updateCameraPosition() {
+      // camPhi 限制在 [-45°, 45°]
+      camPhi += (camPhiTarget - camPhi) * 0.08;
+      camTheta += 0.02; // 缓慢自转
+
+      const phiRad = THREE.MathUtils.degToRad(20 + camPhi); // 默认有点俯视
+      const thetaRad = camTheta;
+
+      const x = camRadius * Math.cos(phiRad) * Math.cos(thetaRad);
+      const y = camRadius * Math.sin(phiRad);
+      const z = camRadius * Math.cos(phiRad) * Math.sin(thetaRad);
+      camera.position.set(x, y, z);
+      camera.lookAt(0, 0, 0);
+    }
+
+    function onResize() {
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      renderer.setSize(w, h);
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+    }
+    window.addEventListener('resize', onResize);
+
+    // ========== 星空背景（简单星云） ==========
+    (function createStarfield() {
+      const starCount = 2000;
+      const positions = new Float32Array(starCount * 3);
+      const colors = new Float32Array(starCount * 3);
+
+      for (let i = 0; i < starCount; i++) {
+        const r = 40 * Math.random() + 20;
+        const theta = Math.random() * Math.PI * 2;
+        const phi = Math.acos(2 * Math.random() - 1);
+        const x = r * Math.sin(phi) * Math.cos(theta);
+        const y = r * Math.sin(phi) * Math.sin(theta);
+        const z = r * Math.cos(phi);
+
+        positions[3*i] = x;
+        positions[3*i+1] = y;
+        positions[3*i+2] = z;
+
+        const t = Math.random();
+        const baseR = 0.9;
+        const baseG = 0.78 + 0.1 * t;
+        const baseB = 0.55 + 0.25 * (1 - t);
+        const fade = 0.4 + 0.6 * Math.random();
+        colors[3*i]   = baseR * fade * 0.7;
+        colors[3*i+1] = baseG * fade * 0.7;
+        colors[3*i+2] = baseB * fade * 0.7;
+      }
+
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+
+      const mat = new THREE.PointsMaterial({
+        size: 0.08,
+        transparent: true,
+        opacity: 0.85,
+        vertexColors: true,
+        depthWrite: false
+      });
+
+      const stars = new THREE.Points(geo, mat);
+      scene.add(stars);
+    })();
+
+    // ========== 粒子星球（16,000 粒子 + 物理） ==========
+    const COUNT = 16000;
+    const positions = new Float32Array(COUNT * 3);
+    const velocities = new Float32Array(COUNT * 3);
+    const targetPositions = new Float32Array(COUNT * 3);
+    const colors = new Float32Array(COUNT * 3);
+
+    const radiusBase = 3.0; // 星球半径（S1 大球）
+    const centerOffset = new THREE.Vector3(0, 0, 0); // 星球中心
+
+    function randomOnSphere(radius) {
+      const u = Math.random();
+      const v = Math.random();
+      const theta = 2 * Math.PI * u;
+      const phi = Math.acos(2 * v - 1);
+      const x = radius * Math.sin(phi) * Math.cos(theta);
+      const y = radius * Math.sin(phi) * Math.sin(theta);
+      const z = radius * Math.cos(phi);
+      return [x, y, z];
+    }
+
+    // 构建“截图风格”的渐变星球：粗颗粒 + 明暗渐变
+    (function initParticles() {
+      for (let i = 0; i < COUNT; i++) {
+        const noise = (Math.random() - 0.5) * 0.20; // 粗糙表面
+        const [x0, y0, z0] = randomOnSphere(radiusBase + noise);
+
+        const ix = 3 * i;
+        positions[ix]   = x0 + centerOffset.x;
+        positions[ix+1] = y0 + centerOffset.y;
+        positions[ix+2] = z0 + centerOffset.z;
+
+        targetPositions[ix]   = x0;
+        targetPositions[ix+1] = y0;
+        targetPositions[ix+2] = z0;
+
+        velocities[ix]   = (Math.random() - 0.5) * 0.002;
+        velocities[ix+1] = (Math.random() - 0.5) * 0.002;
+        velocities[ix+2] = (Math.random() - 0.5) * 0.002;
+
+        // 渐变颜色：模拟左上亮、右下暗
+        const nx = x0 / radiusBase;
+        const ny = y0 / radiusBase;
+        const nz = z0 / radiusBase;
+        const light = THREE.MathUtils.clamp(0.3 + 0.4 * (nx * -0.3 + ny * 0.7 + nz * 0.5), 0.2, 1.0);
+
+        // 基础颜色偏米黄，带一点青色感
+        const baseColor = { r: 0.94, g: 0.86, b: 0.72 }; // #f0dbb8
+        const rimBoost = THREE.MathUtils.clamp(1.0 - Math.abs(ny), 0, 1) * 0.4;
+        const r = THREE.MathUtils.clamp(baseColor.r * light + 0.1 * rimBoost, 0, 1);
+        const g = THREE.MathUtils.clamp(baseColor.g * light + 0.2 * rimBoost, 0, 1);
+        const b = THREE.MathUtils.clamp(baseColor.b * light + 0.3 * rimBoost, 0, 1);
+
+        colors[ix]   = r;
+        colors[ix+1] = g;
+        colors[ix+2] = b;
+      }
+    })();
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+
+    const mat = new THREE.PointsMaterial({
+      size: 0.035,
+      transparent: true,
+      opacity: 0.96,
+      vertexColors: true
+    });
+
+    const planetPoints = new THREE.Points(geo, mat);
+    scene.add(planetPoints);
+    // ====================== 星环（独立装饰，不受粒子爆炸影响） ======================
+function createPlanetRing() {
+  const ringCount = 9000; // 粒子数量，越多越像截图
+  const positions = new Float32Array(ringCount * 3);
+  const colors = new Float32Array(ringCount * 3);
+
+  const innerR = radiusBase * 1.15; // 内圈半径（刚好贴着星球）
+  const outerR = radiusBase * 1.9;  // 外圈半径
+
+  for (let i = 0; i < ringCount; i++) {
+    const angle = Math.random() * Math.PI * 2;
+
+    // 在内外圈之间随机
+    const r = THREE.MathUtils.lerp(innerR, outerR, Math.random());
+
+    // 环带厚度噪声
+    const thickness = (Math.random() - 0.5) * 0.15;
+
+    const x = r * Math.cos(angle);
+    const z = r * Math.sin(angle);
+    const y = thickness; // 环带有一点点厚度
+
+    const ix = i * 3;
+    positions[ix] = x;
+    positions[ix + 1] = y;
+    positions[ix + 2] = z;
+
+    // 米黄色渐变（和星球颜色一致）
+    const t = Math.random();
+    const base = { r: 0.94, g: 0.86, b: 0.72 };
+
+    // 边缘亮，中间暗 → 模拟截图环带纹理
+    const fade = 0.7 + 0.3 * t;
+
+    colors[ix] = base.r * fade;
+    colors[ix + 1] = base.g * fade;
+    colors[ix + 2] = base.b * fade;
+  }
+
+  const ringGeo = new THREE.BufferGeometry();
+  ringGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  ringGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+
+  const ringMat = new THREE.PointsMaterial({
+    size: 0.028,
+    transparent: true,
+    opacity: 0.92,
+    vertexColors: true,
+    depthWrite: false
+  });
+
+  const ring = new THREE.Points(ringGeo, ringMat);
+
+  // 倾斜角度（和截图类似）
+  ring.rotation.x = THREE.MathUtils.degToRad(68);
+
+  // 环带放在星球外部
+  scene.add(ring);
+
+  // 动画中稍微加速自转
+  return ring;
+}
+
+const planetRing = createPlanetRing();
+
+    // ========== 物理更新（速度 + 加速度 + 阻尼） ==========
+    let systemScale = 1.0;
+    let systemScaleTarget = 1.0;
+
+    function updateParticles(dt) {
+      const pos = geo.attributes.position.array;
+      const vel = velocities;
+      const tgt = targetPositions;
+
+      const baseStiffness = 6.5;  // 弹簧强度
+      const damping = 0.75;       // 阻尼
+      const noiseStrength = 0.35; // 流体噪声
+
+      systemScale += (systemScaleTarget - systemScale) * Math.min(1, dt * 4);
+
+      for (let i = 0; i < COUNT; i++) {
+        const ix = 3 * i;
+
+        const tx = tgt[ix]   * systemScale;
+        const ty = tgt[ix+1] * systemScale;
+        const tz = tgt[ix+2] * systemScale;
+
+        const x = pos[ix];
+        const y = pos[ix+1];
+        const z = pos[ix+2];
+
+        let dx = tx - x;
+        let dy = ty - y;
+        let dz = tz - z;
+
+        // 弹簧加速度
+        let ax = dx * baseStiffness;
+        let ay = dy * baseStiffness;
+        let az = dz * baseStiffness;
+
+        // 噪声扰动
+        ax += (Math.random() - 0.5) * noiseStrength;
+        ay += (Math.random() - 0.5) * noiseStrength;
+        az += (Math.random() - 0.5) * noiseStrength;
+
+        // 更新速度
+        vel[ix]   += ax * dt;
+        vel[ix+1] += ay * dt;
+        vel[ix+2] += az * dt;
+
+        // 阻尼（随 dt 平滑）
+        const damp = Math.pow(damping, dt);
+        vel[ix]   *= damp;
+        vel[ix+1] *= damp;
+        vel[ix+2] *= damp;
+
+        // 更新位置
+        pos[ix]   += vel[ix] * dt;
+        pos[ix+1] += vel[ix+1] * dt;
+        pos[ix+2] += vel[ix+2] * dt;
+      }
+
+      geo.attributes.position.needsUpdate = true;
+    }
+
+    // ========== 手势 + 深度 + 视角控制 ==========
+    let lastHandBox = null;
+    let lastGesture = 'none';
+
+    function getFingerStates(lm) {
+      function isOpen(tip, pip) { return lm[tip].y < lm[pip].y; }
+      const wrist = lm[0];
+      const thumbTip = lm[4];
+
+      const indexOpen  = isOpen(8, 5);
+      const middleOpen = isOpen(12, 9);
+      const ringOpen   = isOpen(16, 13);
+      const pinkyOpen  = isOpen(20, 17);
+      const thumbOpen =
+        (thumbTip.x < wrist.x - 0.05) ||
+        (thumbTip.x > wrist.x + 0.05);
+
+      return { thumbOpen, indexOpen, middleOpen, ringOpen, pinkyOpen };
+    }
+
+    function classifyGesture(lm) {
+      const { thumbOpen, indexOpen, middleOpen, ringOpen, pinkyOpen } = getFingerStates(lm);
+      const opens = [thumbOpen, indexOpen, middleOpen, ringOpen, pinkyOpen].filter(Boolean).length;
+      if (opens >= 4) return 'open';
+      if (opens <= 1) return 'fist';
+      return 'other';
+    }
+
+    function calcHandBox(lm) {
+      let minX = 1, minY = 1, maxX = 0, maxY = 0;
+      for (const p of lm) {
+        if (p.x < minX) minX = p.x;
+        if (p.y < minY) minY = p.y;
+        if (p.x > maxX) maxX = p.x;
+        if (p.y > maxY) maxY = p.y;
+      }
+      const area = (maxX - minX) * (maxY - minY);
+      const cx = (minX + maxX) / 2;
+      const cy = (minY + maxY) / 2;
+      return { minX, minY, maxX, maxY, area, cx, cy };
+    }
+
+    function onResults(results) {
+      if (!results.multiHandLandmarks || results.multiHandLandmarks.length === 0) {
+        // 没有手：缓慢恢复默认
+        systemScaleTarget = 1.0;
+        camPhiTarget = 0;
+        lastHandBox = null;
+        lastGesture = 'none';
+        return;
+      }
+
+      const lm = results.multiHandLandmarks[0];
+      const box = calcHandBox(lm);
+      lastHandBox = box;
+
+      const gesture = classifyGesture(lm);
+      lastGesture = gesture;
+
+      // 深度缩放（根据手面积）
+      const area = box.area; // 大概 0.01~0.3
+      const depthT = THREE.MathUtils.clamp((area - 0.02) / 0.22, 0, 1);
+      let depthScale = 0.8 + depthT * 0.7; // 0.8~1.5
+
+      // 张手 / 握拳：在深度缩放的基础上再乘一个系数
+      let gestureScale = 1.0;
+      if (gesture === 'open') gestureScale = 1.2;
+      else if (gesture === 'fist') gestureScale = 0.8;
+
+      systemScaleTarget = depthScale * gestureScale;
+
+      // 视角：根据手中心的垂直位置 cy ∈ [0,1] 映射到 [-35°, 35°]
+      const cy = box.cy;
+      camPhiTarget = THREE.MathUtils.lerp(35, -35, THREE.MathUtils.clamp(cy, 0, 1));
+    }
+
+    // ========== MediaPipe Hands + 摄像头 ==========
+    const hands = new Hands({
+      locateFile: (file) => `https://unpkg.com/@mediapipe/hands/${file}`
+    });
+
+    hands.setOptions({
+      maxNumHands: 1,
+      modelComplexity: 1,
+      minDetectionConfidence: 0.7,
+      minTrackingConfidence: 0.6
+    });
+
+    hands.onResults(onResults);
+
+    let processingFrame = false;
+    async function processVideoFrame() {
+      if (video.readyState >= 2 && !processingFrame) {
+        processingFrame = true;
+        try {
+          await hands.send({ image: video });
+        } catch (e) {
+          console.error(e);
+        }
+        processingFrame = false;
+      }
+      requestAnimationFrame(processVideoFrame);
+    }
+
+    async function initCamera() {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+        video.srcObject = stream;
+        await video.play();
+        requestAnimationFrame(processVideoFrame);
+      } catch (err) {
+        alert('无法启动摄像头：' + err.name + ' - ' + err.message);
+        console.error(err);
+      }
+    }
+
+    // ========== 主循环 ==========
+    let lastTime = performance.now();
+    function animate() {
+      requestAnimationFrame(animate);
+      const now = performance.now();
+      let dt = (now - lastTime) / 1000;
+      lastTime = now;
+      dt = Math.min(dt, 1/30); // 防止某帧过大导致炸飞
+
+      updateParticles(dt);
+      updateCameraPosition();
+
+      renderer.render(scene, camera);
+    }
+
+    onResize();
+    initCamera();
+    animate();
+  </script>
+</body>
+</html>
